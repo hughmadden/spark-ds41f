@@ -14,9 +14,9 @@
       "branch": "codex/spark-ds41f-1209-scaling"
     },
     "container": {
-      "image": "spark-ds41f:1209-scaling-8e5ea5c0f1f7",
+      "image": "spark-ds41f:1209-scaling-7e25982f7155",
       "expected_labels": {
-        "local.spark-ds41f.spark_ds41.tree": "8e5ea5c0f1f73dbdb39defc5b830c6ec8928dceb2a55533a8f6c0a86031fbf20"
+        "local.spark-ds41f.spark_ds41.tree": "7e25982f715548fcad67f01c8accd96a1a8e9f88632a291f79658fda06bb1b0d"
       }
     },
     "environment": {

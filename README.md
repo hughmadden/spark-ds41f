@@ -1,6 +1,6 @@
 # spark-ds41f
 
-> **Fork for switched four- and eight-Spark deployments.** See the [scaling guide](SCALING.md) for two independent TP4 replicas or a single experimental TP8 engine, the [profile](config/tp8-scaling.json) and the [image build](docker/build-scaling.sh). The original 1209 guide and results follow.
+> **Fork for switched four- and eight-Spark deployments.** See the [scaling guide](SCALING.md) for two independent TP4 replicas or a single experimental TP8 engine, the [profile](experiments/2026-12-13-tp8-scaling/candidate.json) and the [image build](experiments/2026-12-13-tp8-scaling/build.sh). The original 1209 guide and results follow.
 
 **DeepSeek V4.1 Flash on DGX Sparks. No switch required.\***
 

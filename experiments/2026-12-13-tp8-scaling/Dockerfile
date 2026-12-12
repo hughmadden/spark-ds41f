@@ -1,5 +1,6 @@
 # Extend an existing local 1209 image with the standalone runtime package.
-FROM spark-ds41f:1209
+ARG BASE_IMAGE=spark-ds41f:1209
+FROM ${BASE_IMAGE}
 ARG TREE
 ARG COMMIT
 COPY . /opt/spark-ds41f/candidate/spark_ds41/
