@@ -18,9 +18,11 @@ stock image. Give each head its own `config/nodes-switched.local.json` with rank
 0–3, its own head address and a disjoint set of workers. Check the listener and
 site settings on each head. The upstream profile listens on all interfaces by
 default. Check each checkout and follow the [upstream launch procedure](docs/setup.md#7-first-start)
-with the same shape selected.
+with the same shape selected. On each test head, check the site selection
+and set it to `tp4-switched` before syncing so remote checks resolve the same shape.
 
 ```sh
+bin/spark site shape tp4-switched --apply
 bin/spark --shape tp4-switched --cluster-config config/cluster.json doctor
 ```
 

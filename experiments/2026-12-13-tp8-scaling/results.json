@@ -1,0 +1,61 @@
+{
+  "status": "component checks passed, serving evaluation pending",
+  "tested_commit": "591f4433ca50d93b2191109a486d8a6ae97faf87",
+  "image_digest": "sha256:2327a83e9ebbb3b70a424a2470b3ae37767fd07ba52435d463e9217416f4c2ce",
+  "package_sha256": "7e25982f715548fcad67f01c8accd96a1a8e9f88632a291f79658fda06bb1b0d",
+  "platform": "Linux aarch64, DGX Spark GB10",
+  "runs": [
+    {
+      "file": "runs/controller.txt",
+      "suite": "Linux controller",
+      "collected": 1019,
+      "passed": 1013,
+      "skipped": 6,
+      "failed": 0,
+      "excerpt": true
+    },
+    {
+      "file": "runs/torch-selection-error.txt",
+      "suite": "PyTorch retry, overly broad discovery",
+      "passed": 6,
+      "errors": 1
+    },
+    {
+      "file": "runs/torch.txt",
+      "suite": "six skipped controller tests in the image",
+      "passed": 6,
+      "skipped": 0
+    },
+    {
+      "file": "runs/release-selection.txt",
+      "suite": "release file classification",
+      "selected": 282,
+      "gate": 186,
+      "excluded": 96,
+      "problems": 0
+    },
+    {
+      "file": "runs/focused.txt",
+      "suite": "in-image focused checks",
+      "passed": 35,
+      "warnings": 9
+    },
+    {
+      "file": "runs/prefill.txt",
+      "suite": "in-image upstream prefill and exchange",
+      "passed": 396,
+      "warnings": 18
+    }
+  ],
+  "receipt_sha256": {
+    "runs/focused.txt": "cb5985e475d23f859c54145a312821bf390d26605d68ad17f9d0b387b6db0d4e",
+    "runs/prefill.txt": "86e88b6f7a66a78422a3a0790311d25a74a2c0b3f1ea2f935e10d057c750d88b",
+    "runs/torch.txt": "88e19891c8501d46c37b6b7e25d4f89ee09483ea4c094ebeff079338c28c0918",
+    "runs/torch-selection-error.txt": "c4ff04a5bee760d47dc785981ee4f7374b86b8a12c8a725a600d24afacea77ec",
+    "runs/release-selection.txt": "bafdd422de65690b4b9c617782a881186e11b3518c29b2a11139b852657adca0",
+    "runs/controller.txt": "e081632d86f607826854835e0d955e98b08850a2d74215072b32543a680dfcb0"
+  },
+  "serving_runs": [],
+  "quality_gate": null,
+  "performance_verdict": null
+}

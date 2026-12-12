@@ -1,0 +1,11 @@
+{
+  "repository_commit": "dd8841721b1d2f1eab130fed662d130ac3878d9c",
+  "promoted_baseline": "spark-ds41f-1209",
+  "image_digest": "sha256:68f84ba777560b8ed099dbe0cde7459658f97d6c77be83acee01a537b6ff532f",
+  "upstream_lock_sha256": "534eba9455cd75c10098dcb5cd849f8a62633cbb20eec8a1e43c483f6ab7f01c",
+  "recipe_sha256": "b86d8ba9797ec21fd685e1abc6509fc5f74074f9a45bfbab3013411e4b905797",
+  "vllm_base": "de7cf7f8cb5dc47d2e65207e0fabbe2c8f0d73b3",
+  "vllm_patch_head": "ebbddec2e825bbb16a92e1c04425d42d3c0741bc",
+  "sonar_revision": "d430736ed3af6821bf131b711add441b155a8d68",
+  "cluster_state_receipt": null
+}

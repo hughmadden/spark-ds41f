@@ -1,0 +1,22 @@
+...................................                      [100%]
+=============================== warnings summary ===============================
+tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_panel_down_and_folded_combine[2-128]
+tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_panel_down_and_folded_combine[2-128]
+tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_panel_down_and_folded_combine[2-128]
+tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_panel_down_and_folded_combine[2-320]
+tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_panel_down_and_folded_combine[2-320]
+tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_panel_down_and_folded_combine[2-320]
+tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_compact_moe_bits[idx0-128]
+tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_compact_moe_bits[idx0-128]
+tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_compact_moe_bits[idx0-128]
+  /usr/local/lib/python3.14/dist-packages/tilelang/language/eager/builder.py:1172: DeprecationWarning: Failing to pass a value to the 'type_params' parameter of 'typing._eval_type' is deprecated, as it leads to incorrect behaviour when calling typing._eval_type on a stringified annotation that references a PEP 695 type parameter. It will be disallowed in Python 3.15.
+    hints[name] = _eval_type(value, globalns=globalns, localns=localns)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+============================= slowest 5 durations ==============================
+12.37s call     tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_compact_moe_bits[idx0-128]
+8.71s call     tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_compact_moe_bits[idx0-320]
+8.09s call     tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_panel_down_and_folded_combine[2-128]
+6.19s call     tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_compact_moe_bits[idx1-128]
+5.89s call     tests/kernels/moe/test_deepseek_v41_tilelang_moe.py::test_tp8_panel_down_and_folded_combine[2-320]
+35 passed, 9 warnings, 16 subtests passed in 63.51s (0:01:03)

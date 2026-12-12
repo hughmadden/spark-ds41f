@@ -1,0 +1,11 @@
+test_guards (test_tp8_compact_moe.CompactTest.test_guards) ... ok
+test_ordered_sum (test_tp8_compact_moe.CompactTest.test_ordered_sum) ... ok
+test_plan_and_workspace (test_tp8_compact_moe.CompactTest.test_plan_and_workspace) ... ok
+test_both_legs_checked_before_send (test_tp8_packed_rs_ag.PackedCollectiveTests.test_both_legs_checked_before_send) ... ok
+test_eligibility (test_tp8_packed_rs_ag.PackedCollectiveTests.test_eligibility) ... ok
+test_rank_chunks (test_tp8_packed_rs_ag.PackedCollectiveTests.test_rank_chunks) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.405s
+
+OK
