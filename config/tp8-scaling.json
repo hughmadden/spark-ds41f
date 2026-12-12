@@ -1,0 +1,33 @@
+{
+  "extends": {"config": "config/cluster.json", "shape": "tp8-switched"},
+  "notes": "Experimental TP8 prefill and reduction settings for the scaling image. Keep all ranks on the same profile.",
+  "unset": ["glp"],
+  "serve_options": {
+    "--host": "127.0.0.1",
+    "--max-num-batched-tokens": "33216",
+    "--long-prefill-token-threshold": "33024",
+    "--kv-cache-memory-bytes": "12884901888"
+  },
+  "set": {
+    "deployment": {
+      "repository": "https://github.com/hughmadden/spark-ds41f.git",
+      "branch": "codex/spark-ds41f-1209-scaling"
+    },
+    "container": {
+      "image": "spark-ds41f:1209-scaling-8e5ea5c0f1f7",
+      "expected_labels": {
+        "local.spark-ds41f.spark_ds41.tree": "8e5ea5c0f1f73dbdb39defc5b830c6ec8928dceb2a55533a8f6c0a86031fbf20"
+      }
+    },
+    "environment": {
+      "DS41_PARALLEL_JIT": "1",
+      "TILELANG_PREPARE_EXECUTOR": "thread",
+      "TILELANG_COMPILE_WORKERS": "6",
+      "SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES": "163840",
+      "VLLM_DS41_TP8_PAIRED_PREFILL": "1",
+      "VLLM_DS41_TP8_PAIRED_PREFILL_CHECK": "first",
+      "VLLM_DS41_TP8_MOE_PANELS": "2",
+      "VLLM_DS41_TP8_MOE_PANELS_CHECK": "first"
+    }
+  }
+}
