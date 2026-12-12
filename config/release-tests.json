@@ -194,6 +194,8 @@
   "packages/spark_ds41/tests/models/test_deepseek_v4_1_prepare.py": "TileLang kernel declaration, collection and binding",
   "packages/spark_ds41/tests/models/test_deepseek_v4_1_quant_ignore.py": "hf_to_vllm_mapper quantization ignored_layers renaming on DS4.1 VL wrapper (added by 0827)",
   "packages/spark_ds41/tests/models/test_deepseek_v4_1_sp_prefill.py": "sequence-parallel prefill layout, collectives and lockstep model run",
+  "packages/spark_ds41/tests/models/test_moe_panels.py": "TP8 expert panel eligibility, exchange ordering and rank agreement",
+  "packages/spark_ds41/tests/models/test_paired_prefill.py": "TP8 paired query partitioning, ordered projection and rank agreement",
   "packages/spark_ds41/tests/models/test_tilelang_l2_prefetch.py": "side-stream TileLang L2 weight prefetch kernel launch and scheduling invariants",
   "packages/spark_ds41/tests/multimodal/test_prefix_cache_fastpath.py": "parallel blake3 image hashing, lazy PIL metadata caching, and prefix-cache multimodal stripping and self-healing (added by 0812)",
   "packages/spark_ds41/tests/parser/engine/test_deepseek_v41_dsml_provenance.py": "DSML structure only from the DSML token, streaming and whole (#955)",

@@ -1,6 +1,7 @@
 """CPU-only dispatch and layout checks. No GPU or network kernels execute here."""
 
 import importlib.util
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -12,18 +13,25 @@ except ImportError:
     torch = None
 
 
+@patch.dict(os.environ, SPARK_DS41F_TP8_PACKED_RS_AG="1")
 def load_collectives():
-    path = Path(__file__).resolve().parents[1] / "packages/spark_ds41/spark_ds41/tilelang/collectives.py"
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "packages/spark_ds41/spark_ds41/tilelang/collectives.py"
+    )
     spec = importlib.util.spec_from_file_location("_tp8_collectives", path)
     mod = importlib.util.module_from_spec(spec)
     tilelang = MagicMock()
-    with patch.dict(sys.modules, {
-        spec.name: mod,
-        "tilelang": tilelang,
-        "tilelang.language": tilelang.language,
-        "vllm.distributed.device_communicators.pynccl": MagicMock(),
-        "spark_ds41.tilelang": MagicMock(),
-    }):
+    with patch.dict(
+        sys.modules,
+        {
+            spec.name: mod,
+            "tilelang": tilelang,
+            "tilelang.language": tilelang.language,
+            "vllm.distributed.device_communicators.pynccl": MagicMock(),
+            "spark_ds41.tilelang": MagicMock(),
+        },
+    ):
         spec.loader.exec_module(mod)
     return mod
 
@@ -32,7 +40,6 @@ def load_collectives():
 class PackedCollectiveTests(unittest.TestCase):
     def setUp(self):
         self.c = load_collectives()
-        self.c._TP8_PACKED_RS_AG = True
 
     def test_eligibility(self):
         use = self.c._use_tp8_packed_rs_ag
@@ -79,6 +86,12 @@ class PackedCollectiveTests(unittest.TestCase):
                     self.assertEqual(dim, 0)
                     self.assertEqual(packed.shape, (rows * 8, 640))
                     self.assertEqual(packed.data_ptr(), x.data_ptr())
-                    self.assertTrue(torch.equal(packed.chunk(8)[rank].flatten(), x.flatten().chunk(8)[rank]))
+                    self.assertTrue(
+                        torch.equal(packed.chunk(8)[rank].flatten(), x.flatten().chunk(8)[rank])
+                    )
                     comm.all_gather.assert_called_once_with(comm.reduce_scatter.return_value, 0)
                     self.assertTrue(torch.equal(got, expected))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -72,6 +72,12 @@ class ClassificationTest(unittest.TestCase):
                      "tests/v1/worker/test_startup_*": "overlaps the gate entry"},
     }
 
+    def test_each_package_test_has_one_classification(self):
+        config = release_tests.load_config()
+        for path in release_tests.package_test_files():
+            with self.subTest(path=path):
+                self.assertEqual(len(release_tests.classify(path, config)), 1)
+
     def test_each_class_and_unclassified(self):
         classify = release_tests.classify
         self.assertEqual(classify("tests/kernels/test_deepseek_v41_engram_rows.py", self.CONFIG),

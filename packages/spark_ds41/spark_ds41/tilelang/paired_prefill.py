@@ -209,9 +209,11 @@ class PairedPrefill:
         """Debug run only. Compare even signed zeros and fail together on all ranks."""
         import torch
         from vllm.distributed import get_tp_group
+        from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
         expected = layer._wo_projection_weights.project_sp(reference, sp)
-        mismatch = not torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
+        with gpu_sync_allowed():
+            mismatch = not torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
         with torch.inference_mode(False):
             failed = torch.tensor([int(mismatch)], device="cpu", dtype=torch.int32)
             torch.distributed.all_reduce(failed, group=get_tp_group().cpu_group)
