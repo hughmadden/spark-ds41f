@@ -22,7 +22,8 @@ from __future__ import annotations
 
 import threading
 import weakref
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry, VllmJitKernel
@@ -640,6 +641,44 @@ def _call_index_sig(impl: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) ->
         return None
 
 
+@contextmanager
+def _compile_affinity(workers: int) -> Iterator[None]:
+    """Let compiler threads inherit the container CPUs, then restore the worker pin."""
+    import os
+
+    if (
+        workers <= 1
+        or os.getenv("DS41_PARALLEL_JIT") != "1"
+        or not os.getenv("VLLM_CONTAINER_CPUSET")
+        or not hasattr(os, "sched_getaffinity")
+        or not hasattr(os, "sched_setaffinity")
+    ):
+        yield
+        return
+
+    from vllm.logger import init_logger
+    from spark_ds41.worker.cpu_affinity import get_container_cpuset
+
+    original = os.sched_getaffinity(0)
+    container = get_container_cpuset(record_env=False)
+    if not original < container:
+        yield
+        return
+
+    logger = init_logger(__name__)
+    os.sched_setaffinity(0, container)
+    try:
+        logger.info(
+            "Parallel JIT on %s, saving pin %s", sorted(container), sorted(original)
+        )
+        yield
+    finally:
+        os.sched_setaffinity(0, original)
+        if os.sched_getaffinity(0) != original:
+            raise RuntimeError("Could not restore inference thread affinity")
+        logger.info("Restored inference pin %s", sorted(original))
+
+
 def _prepare_with_warm_index(calls: list[TileLangCall]) -> None:
     """Load warm-cached declared kernels directly from TileLang's disk cache
     without re-elaborating Python AST -> TVM TIRScript (``impl.get_tir()``),
@@ -661,7 +700,9 @@ def _prepare_with_warm_index(calls: list[TileLangCall]) -> None:
     t_start = time.monotonic()
 
     if not calls or not tl_env.is_cache_enabled() or tl_cache.frozen() is not None:
-        tilelang.prepare(calls, num_workers=compile_workers(), progress=PROGRESS.report)
+        workers = compile_workers()
+        with _compile_affinity(workers):
+            tilelang.prepare(calls, num_workers=workers, progress=PROGRESS.report)
         return
 
     try:
@@ -685,7 +726,9 @@ def _prepare_with_warm_index(calls: list[TileLangCall]) -> None:
         read_roots = []
 
     if not cache_dir or not cache_namespace:
-        tilelang.prepare(calls, num_workers=compile_workers(), progress=PROGRESS.report)
+        workers = compile_workers()
+        with _compile_affinity(workers):
+            tilelang.prepare(calls, num_workers=workers, progress=PROGRESS.report)
         return
 
     prov = _prepare_index_provenance(cache_namespace)
@@ -832,33 +875,10 @@ def _prepare_with_warm_index(calls: list[TileLangCall]) -> None:
                 )
                 compiled = None
         if compiled is None:
-            # Compiler subprocesses otherwise inherit the serving thread's
-            # single CPU. Restore its pin before the first forward, even on error.
-            original = None
-            try:
-                if (
-                    os.getenv("DS41_PARALLEL_JIT") == "1"
-                    and workers > 1
-                    and hasattr(os, "sched_getaffinity")
-                    and os.getenv("VLLM_CONTAINER_CPUSET")
-                ):
-                    from spark_ds41.worker.cpu_affinity import get_container_cpuset
-
-                    current = os.sched_getaffinity(0)
-                    container = get_container_cpuset(record_env=False)
-                    if current < container:
-                        os.sched_setaffinity(0, container)
-                        original = current
-                        logger.info("Parallel JIT on %s, saving pin %s", sorted(container), sorted(current))
+            with _compile_affinity(workers):
                 compiled = tilelang.prepare(
                     miss_calls, num_workers=workers, progress=_miss_progress
                 )
-            finally:
-                if original is not None:
-                    os.sched_setaffinity(0, original)
-                    if os.sched_getaffinity(0) != original:
-                        raise RuntimeError("Could not restore inference thread affinity")
-                    logger.info("Restored inference pin %s", sorted(original))
         updated = False
         for (_, sig), kernel in zip(miss_items, compiled or ()):
             if sig is None:

@@ -60,6 +60,43 @@ def test_compile_workers_scales_with_mem_available(monkeypatch, tmp_path: Path):
     assert prepare.compile_workers(meminfo_path=_write_meminfo(tmp_path, 14.5)) == 2
 
 
+def test_compile_affinity_restores_worker_pin(monkeypatch):
+    monkeypatch.setenv("DS41_PARALLEL_JIT", "1")
+    monkeypatch.setenv("VLLM_CONTAINER_CPUSET", "4-7")
+    pins = [{6}]
+
+    def set_affinity(pid, cpus):
+        assert pid == 0
+        pins.append(set(cpus))
+
+    monkeypatch.setattr("os.sched_getaffinity", lambda pid: pins[-1], raising=False)
+    monkeypatch.setattr("os.sched_setaffinity", set_affinity, raising=False)
+
+    with prepare._compile_affinity(6):
+        assert pins[-1] == {4, 5, 6, 7}
+    assert pins[-1] == {6}
+    with pytest.raises(ValueError, match="compile failed"):
+        with prepare._compile_affinity(6):
+            assert pins[-1] == {4, 5, 6, 7}
+            raise ValueError("compile failed")
+    assert pins[-1] == {6}
+
+
+@pytest.mark.parametrize(
+    "enabled, workers, cpuset",
+    [("0", 6, "4-7"), ("1", 1, "4-7"), ("1", 6, ""), ("1", 6, "6"), ("1", 6, "4-5")],
+)
+def test_compile_affinity_leaves_pin_alone(monkeypatch, enabled, workers, cpuset):
+    monkeypatch.setenv("DS41_PARALLEL_JIT", enabled)
+    monkeypatch.setenv("VLLM_CONTAINER_CPUSET", cpuset)
+    monkeypatch.setattr("os.sched_getaffinity", lambda pid: {6}, raising=False)
+    monkeypatch.setattr(
+        "os.sched_setaffinity", lambda *_: pytest.fail("unexpected repin"), raising=False
+    )
+    with prepare._compile_affinity(workers):
+        pass
+
+
 def test_fast_load_workers_throttles_when_tight(tmp_path: Path):
     assert (
         prepare._fast_load_workers(
