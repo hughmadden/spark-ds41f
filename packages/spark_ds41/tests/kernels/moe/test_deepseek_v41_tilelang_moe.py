@@ -1049,3 +1049,30 @@ def test_late_trigger_rows_scales_with_geometry_and_sms():
         tokens, ids, route_weights, plan_late.prepare_weights(w13_packed, w13_sf, w2_packed, w2_sf), out_late
     )
     assert torch.equal(out_early.view(torch.int16), out_late.view(torch.int16))
+
+
+@pytest.mark.parametrize("width", [128, 320])
+@pytest.mark.parametrize("idx", [torch.int32, torch.int64])
+def test_tp8_compact_moe_bits(width, idx):
+    """Check masked routes, repeated experts, W2 K tail, both PDL modes and folded BF16."""
+    opts = dict(
+        swiglu_limit=LIMIT, out_dtype=torch.float32, idx_dtypes=(idx,),
+        max_rows=192, late_rows=19 if width == 320 else 47,
+    )
+    stock = _plan(384, 6, 5120, width, **opts)
+    packed = _plan(384, 6, 5120, width, compact_tp=8, **opts)
+    # The GEMM's expert extent is dynamic. Materialize only the eight experts
+    # addressed by this test, keeping the 384-expert dispatch and histogram.
+    w13, s13, _ = _experts(8, 2 * width, 5120, 17)
+    w2, s2, _ = _experts(8, 5120, width, 27)
+    weights = stock.prepare_weights(w13, s13, w2, s2)
+    for rows in (1, 6, 16, 17, 18, 19, 48, 72, 85, 86, 192):
+        ids, scores = _routes(rows, 8, 6, 37, idx)
+        ids[3::7] = -1
+        ids[1::4, 2] = -1
+        x = torch.randn((rows, 5120), device=DEVICE, generator=_gen(47)).bfloat16()
+        cast = cast_mxfp8(x)
+        a, b = torch.empty_like(x), torch.empty_like(x)
+        stock.run(cast, ids, scores, weights, a, shared=x)
+        packed.run(cast, ids, scores, weights, b, shared=x)
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16)), (width, rows)

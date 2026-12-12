@@ -832,9 +832,33 @@ def _prepare_with_warm_index(calls: list[TileLangCall]) -> None:
                 )
                 compiled = None
         if compiled is None:
-            compiled = tilelang.prepare(
-                miss_calls, num_workers=workers, progress=_miss_progress
-            )
+            # Compiler subprocesses otherwise inherit the serving thread's
+            # single CPU. Restore its pin before the first forward, even on error.
+            original = None
+            try:
+                if (
+                    os.getenv("DS41_PARALLEL_JIT") == "1"
+                    and workers > 1
+                    and hasattr(os, "sched_getaffinity")
+                    and os.getenv("VLLM_CONTAINER_CPUSET")
+                ):
+                    from spark_ds41.worker.cpu_affinity import get_container_cpuset
+
+                    current = os.sched_getaffinity(0)
+                    container = get_container_cpuset(record_env=False)
+                    if current < container:
+                        os.sched_setaffinity(0, container)
+                        original = current
+                        logger.info("Parallel JIT on %s, saving pin %s", sorted(container), sorted(current))
+                compiled = tilelang.prepare(
+                    miss_calls, num_workers=workers, progress=_miss_progress
+                )
+            finally:
+                if original is not None:
+                    os.sched_setaffinity(0, original)
+                    if os.sched_getaffinity(0) != original:
+                        raise RuntimeError("Could not restore inference thread affinity")
+                    logger.info("Restored inference pin %s", sorted(original))
         updated = False
         for (_, sig), kernel in zip(miss_items, compiled or ()):
             if sig is None:

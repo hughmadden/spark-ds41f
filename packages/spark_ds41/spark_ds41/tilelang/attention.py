@@ -90,6 +90,14 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
         before memory profiling."""
         super().declare_kernels()
         calls = self._plan_calls()
+        if os.getenv("VLLM_DS41_TP8_PAIRED_PREFILL") == "1":
+            from .paired_prefill import PairedPrefill, enabled
+
+            if enabled(self):
+                self._paired_prefill = PairedPrefill(self)
+                mla, _, _ = self._plan_args()
+                calls.extend(_mla_calls(16, *mla[1:]))
+                calls.extend(self._paired_prefill.calls)
         prepare.declare(lambda: calls, bind=self._bind_plans)
 
     def _plan_args(self) -> tuple[tuple, dict, dict]:
@@ -177,6 +185,9 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
         with torch.inference_mode(False):
             self._prepare(self.rotary_emb.cos_sin_cache.device)
         self._tilelang_plans = self._build_tilelang_plans()
+        if (paired := getattr(self, "_paired_prefill", None)) is not None:
+            mla, _, _ = self._plan_args()
+            paired.bind(self, _mla_plan(16, *mla[1:]))
 
     def _tilelang(self) -> SimpleNamespace:
         """This layer's plans (built when its kernels are bound; the cache pages

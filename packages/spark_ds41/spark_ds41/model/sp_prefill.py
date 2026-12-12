@@ -826,6 +826,8 @@ def project_reduce_scatter_current(
             f"SP reduce-scatter of {rows} rows ({padded_rows} padded) outside its "
             f"forward ({sp})"
         )
+    if hasattr(type(project), "exchange_panels"):
+        return project.exchange_panels(sp, row_shape, dtype, device, then)
     return sp.project_reduce_scatter(
         project,
         row_shape,

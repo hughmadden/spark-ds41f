@@ -1776,6 +1776,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         if not defer_q and finish_front is not None:
             finish_front()
             finish_front = None
+        paired = getattr(self, "_paired_prefill", None) if sp_rows is not None else None
+        if paired is not None:
+            if (
+                paired.eligible(sp_rows, swa, rows) and q_cast is not None
+                and not _INDEX_SPLIT_CHECK and not overlap_decode
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                defer_q = True
+            else:
+                paired = None
         if defer_q:
             q = None
         elif self.n_local_heads > 0:
@@ -1884,12 +1894,21 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                         index_query=index_query,
                         deferred_q=deferred_q,
                         finish_front=finish_front,
+                        **({"paired": paired} if paired is not None else {}),
                     )
                 else:
                     if finish_front is not None:
                         finish_front()
                     self.forward_mqa(q, kv, positions, output, index_query=index_query)
                 del q, kv, index_query, deferred_q
+                if paired is not None:
+                    if paired.check:
+                        output, reference = output
+                    result = paired.project(self._wo_projection_weights, output, sp_rows)
+                    if paired.check:
+                        paired.verify(self, result, reference, sp_rows)
+                    l2_prefetch.issue(self._l2pf_ffn, rows)
+                    return result
         return self._o_proj(output, sp_rows=sp_rows)
 
     def _issue_wo_prefetch(self, rows, *, after):
@@ -2097,6 +2116,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         index_query=None,
         deferred_q=None,
         finish_front=None,
+        paired=None,
     ):
         pending_aux = self.__dict__.pop("_pending_decode_aux", None)
         if (
@@ -2380,7 +2400,15 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         if finish_front is not None:
             finish_front()
             finish_front = None
-        if deferred_q is not None:
+        if paired is not None:
+            if paired.check:
+                with kernels.mxfp8_inputs(deferred_q[1]):
+                    ref_q = self.wq_b(deferred_q[0]).view(rows, self.n_local_heads, 512)
+                ref_q = self._rope(ref_q, positions, "q")
+            q = paired.query(self, deferred_q[1], positions, rows)
+            deferred_q = None
+            self._issue_wo_prefetch(rows, after="q-b")
+        elif deferred_q is not None:
             qr, q_cast = deferred_q
             deferred_q = None
             with kernels.mxfp8_inputs(q_cast):
@@ -2435,6 +2463,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             )
         # Keep the borrowed arena, not aliases of the transient query storage.
         retain_cuda_graph_capture_resource(arena)
+        if paired is not None:
+            paired.attend(
+                self, rows, q, output, positions, swa_indices, swa_lengths, **kwargs
+            )
+            if not paired.check:
+                return output
+            paired_output = output
+            q, output = ref_q, torch.empty_like(ref_q)
         self._attend(
             mode,
             q,
@@ -2445,6 +2481,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             swa_lengths=swa_lengths[:rows],
             **kwargs,
         )
+        if paired is not None:
+            return paired_output, output
         return output
 
     def _decode_is_padding(self, swa, rows: int) -> torch.Tensor | None:

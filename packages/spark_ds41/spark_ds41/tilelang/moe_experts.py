@@ -19,6 +19,7 @@ step uses atomics on results, so a token's output does not depend on the
 rest of the batch.
 """
 
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -368,6 +369,11 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
             if idx_dtype is not None
             else (torch.int32, torch.int64),
             max_rows=max_rows,
+            compact_tp=(
+                self.moe_config.moe_parallel_config.tp_size
+                if os.environ.get("SPARK_DS41F_TP8_COMPACT_MOE") == "1" and slot_cfg is None
+                else 0
+            ),
             **plan_kw,
         )
         if slot_cfg is not None:

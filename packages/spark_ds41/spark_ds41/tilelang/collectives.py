@@ -23,6 +23,7 @@ exchange directly.
 # No `from __future__ import annotations`: TileLang reads the prim_func
 # annotations eagerly, and the symbolic shape must resolve.
 import math
+import os
 from dataclasses import dataclass
 from functools import cache
 
@@ -35,6 +36,9 @@ from spark_ds41.tilelang import prepare
 
 _VEC = 8  # BF16 per thread: one 16-byte access
 MAX_RANK_ORDER_WORLD = 8
+# Set identically on all ranks before warmup/capture. The one-shot all-reduce
+# still wins through SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES.
+_TP8_PACKED_RS_AG = os.environ.get("SPARK_DS41F_TP8_PACKED_RS_AG") == "1"
 
 
 @tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True})
@@ -711,6 +715,19 @@ def reduce_scatter_rank_order(
     return rank_order_sum(exchange_rank_order(comm, input_tensor, rank, world))
 
 
+def _use_tp8_packed_rs_ag(x: torch.Tensor, world: int) -> bool:
+    return (
+        _TP8_PACKED_RS_AG
+        and world == 8
+        and x.ndim == 2
+        and x.shape[1] == 5120
+        and 16 <= x.shape[0] <= 192
+        and x.dtype == torch.bfloat16
+        and x.is_cuda
+        and x.is_contiguous()
+    )
+
+
 def all_reduce_rank_order(
     comm,
     input_tensor: torch.Tensor,
@@ -723,8 +740,22 @@ def all_reduce_rank_order(
     reduce-scattered in rank order, then all-gathered, which moves bits without
     arithmetic. A row has the same bits as the one-shot path would give it. The
     padding rows (zeros, TileLang's fill) are summed and gathered like the others,
-    then dropped."""
+    then dropped. The optional TP8 decode path skips padding entirely."""
     rows = input_tensor.shape[0]
+    if _use_tp8_packed_rs_ag(input_tensor, world):
+        # Only the ownership boundaries change. Each rank gets R contiguous
+        # 1280-byte rows. Dim-0 gather restores the original flat order.
+        packed = input_tensor.view(-1, 640)
+        # Check both legs before starting either, including the capture limits.
+        if (
+            getattr(roce_comm, "disabled", True)
+            or roce_comm.world_size != world
+            or not roce_comm.should_reduce_scatter(packed, 0)
+            or not roce_comm.should_all_gather(packed[:rows], 0)
+        ):
+            raise RuntimeError(f"TP8 packed RS+AG requires SparkNet RoCE for {rows} rows")
+        own = roce_comm.reduce_scatter(packed, 0)
+        return roce_comm.all_gather(own, 0).view(input_tensor.shape)
     flat = input_tensor.reshape(rows, -1)
     padded = -(-rows // world) * world
     if padded != rows or not flat.is_contiguous():

@@ -42,6 +42,7 @@ results, so a token's output does not depend on the rest of the batch.
 """
 
 import math
+import os
 
 import tilelang
 import tilelang.language as T
@@ -95,15 +96,18 @@ def late_trigger_rows(
     return max(2, math.ceil(LATE_TRIGGER_WAVES * num_sms / ctas_per_row))
 
 
-def _dispatch_macros(num_experts, threads):
+def _dispatch_macros(num_experts, threads, route_warps=None):
     warps = threads // 32
+    # At most 16 * 6 routes land in the first three warps. The scan still
+    # needs all 512 threads to cover 384 experts, including zero-count experts.
+    route_warps = warps if route_warps is None else route_warps
     warp_steps = (warps - 1).bit_length()
     assert threads >= num_experts and threads & (threads - 1) == 0
 
     @T.macro
     def clear_warp_count(tx, warp_count):
-        for i in T.serial(T.ceildiv((warps + 1) * num_experts, threads)):
-            if i * threads + tx < (warps + 1) * num_experts:
+        for i in T.serial(T.ceildiv((route_warps + 1) * num_experts, threads)):
+            if i * threads + tx < (route_warps + 1) * num_experts:
                 warp_count[
                     (i * threads + tx) // num_experts, (i * threads + tx) % num_experts
                 ] = 0
@@ -112,7 +116,7 @@ def _dispatch_macros(num_experts, threads):
     def rank_routes(TopkIdx, routes, base, topk, tx, warp_count):
         """For route base + tx: its expert, and its rank among the chunk's routes to it.
 
-        Leaves the chunk's per-expert counts in warp_count[warps, :].
+        Leaves the chunk's per-expert counts in warp_count[route_warps, :].
         """
         expert = T.alloc_var(T.int32)
         rank = T.alloc_var(T.int32)
@@ -140,11 +144,11 @@ def _dispatch_macros(num_experts, threads):
         # Exclusive per-warp bases of each expert, in warp order.
         if tx < num_experts:
             run = 0
-            for w in T.serial(warps):
+            for w in T.serial(route_warps):
                 held = warp_count[w, tx]
                 warp_count[w, tx] = run
                 run += held
-            warp_count[warps, tx] = run
+            warp_count[route_warps, tx] = run
         T.sync_threads()
         if expert >= 0:
             rank += warp_count[warp, expert]
@@ -234,6 +238,8 @@ def moe_dispatch_v41(
     idx_dtype=T.int64,
     threads: int = _CHUNK,
     slot_map: bool = False,
+    compact_output: bool = False,
+    tiny: bool = False,
 ):
     """Build one dispatch kernel.
 
@@ -244,7 +250,11 @@ def moe_dispatch_v41(
     """
     rows, tiles, chunks = T.dynamic("rows, tiles, chunks")
     warps = threads // 32
-    clear_warp_count, rank_routes, layout = _dispatch_macros(num_experts, threads)
+    if tiny:
+        assert compact_output and part == "fused" and topk == 6
+        warps = 3
+    assert not (compact_output and slot_map)
+    clear_warp_count, rank_routes, layout = _dispatch_macros(num_experts, threads, warps)
 
     if part == "fused":
 
@@ -311,7 +321,12 @@ def moe_dispatch_v41(
                             LayoutWeights[scan[expert] + rank] = TopkWeights[
                                 tx // topk, tx % topk
                             ]
-                            RoutePos[tx // topk, tx % topk] = scan[expert] + rank
+                            # In compact mode down scatters back by original
+                            # route id. Missing routes must *still* be -1.
+                            if compact_output:
+                                RoutePos[tx // topk, tx % topk] = tx
+                            else:
+                                RoutePos[tx // topk, tx % topk] = scan[expert] + rank
                     else:
                         RoutePos[tx // topk, tx % topk] = -1
 
@@ -517,7 +532,10 @@ def moe_dispatch_v41(
                     pos = ExpertOffset[expert] + ChunkCount[c, expert] + Rank[r]
                     Order[pos] = r
                     LayoutWeights[pos] = TopkWeights[r // topk, r % topk]
-                    RoutePos[r // topk, r % topk] = pos
+                    if compact_output:
+                        RoutePos[r // topk, r % topk] = r
+                    else:
+                        RoutePos[r // topk, r % topk] = pos
                 else:
                     RoutePos[r // topk, r % topk] = -1
 
@@ -600,6 +618,52 @@ def moe_combine_v41(
     return moe_combine
 
 
+@tilelang.jit(
+    pass_configs={
+        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+        tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
+        tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
+    },
+)
+def moe_panel_combine(hidden: int, topk: int, panels: int, index: int):
+    """Stock unweighted folded combine on one contiguous panel of hidden columns."""
+    rows, layout_rows = T.dynamic("rows, layout_rows")
+    width = hidden // panels
+    offset = width * index
+    block = 512 if width % 512 == 0 else 256
+    assert hidden % panels == 0 and width % block == 0
+
+    @T.prim_func
+    def combine(
+        Y: T.Tensor([layout_rows, hidden], T.bfloat16),
+        RoutePos: T.Tensor([rows, topk], T.int32),
+        Shared: T.Tensor([rows, hidden], T.bfloat16),
+        Out: T.Tensor([rows, width], T.bfloat16),
+    ):
+        with T.Kernel(width // block, rows, threads=block // 8) as (bd, row):
+            acc = T.alloc_fragment([block], T.float32)
+            pos = T.alloc_local([topk], T.int32)
+            sv = T.alloc_fragment([block], T.bfloat16)
+            T.clear(acc)
+            for k in T.unroll(topk):
+                pos[k] = RoutePos[row, k]
+            pdl.chain()
+            for d in T.Parallel(block):
+                sv[d] = Shared[row, offset + bd * block + d]
+            for k in T.unroll(topk):
+                if pos[k] >= 0:
+                    for d in T.Parallel(block):
+                        acc[d] = acc[d] + T.cast(
+                            Y[pos[k], offset + bd * block + d], T.float32
+                        )
+            for d in T.Parallel(block):
+                Out[row, bd * block + d] = T.cast(
+                    acc[d] + T.cast(sv[d], T.float32), T.bfloat16
+                )
+
+    return combine
+
+
 def layout_tiles(rows: int, topk: int, block_M: int, num_experts: int) -> int:
     """Tiles of the contiguous layout.
 
@@ -643,6 +707,7 @@ class MoeDispatchV41Plan:
         max_routes: int | None = None,
         weighted: bool = False,
         slot_map: bool = False,
+        compact_output: bool = False,
     ):
         self.num_experts, self.topk, self.block_M, self.hidden = (
             num_experts,
@@ -656,6 +721,7 @@ class MoeDispatchV41Plan:
         self.max_routes = max_routes
         self.weighted = weighted
         self.slot_map = slot_map
+        self.compact_output = compact_output
 
     def kernels(self) -> dict:
         """Every kernel of the plan, as the calls ``bind`` makes."""
@@ -693,6 +759,18 @@ class MoeDispatchV41Plan:
             )
             for part in parts
         }
+        if self.compact_output:
+            assert not self.slot_map and topk == 6
+            for part in ("fused", "scatter"):
+                if part in kernels:
+                    kernels[part] = prepare.call(
+                        moe_dispatch_v41, num_experts, topk, block_M, part, tl_idx,
+                        compact_output=True,
+                    )
+            kernels["tiny"] = prepare.call(
+                moe_dispatch_v41, num_experts, topk, block_M, "fused", tl_idx,
+                compact_output=True, tiny=True,
+            )
         weights = (False, True) if self.weighted else (False,)
         kernels["combine_kernels"] = {
             (s, w): prepare.call(moe_combine_v41, hidden, topk, s, w, out_dtype=tl_out)
@@ -752,7 +830,8 @@ class MoeDispatchV41Plan:
         if self.slot_map and expert_to_slot is None:
             raise ValueError("slot_map dispatch requires expert_to_slot")
         if rows * self.topk <= _CHUNK:
-            self.fused(
+            launch = self.tiny if self.compact_output and rows * self.topk <= 96 else self.fused
+            launch(
                 topk_idx,
                 topk_weights,
                 *(layout[name] for name in self._LAYOUT),
@@ -910,10 +989,13 @@ def _grouped_fp8_fp4_gemm(
     coded_scales: bool = False,
     narrow_codes: bool = False,
     trigger_after_loop: bool = False,
+    output_panels: int = 1,
+    output_panel: int = 0,
     swizzle_panel: int = 0,
     eviction_policy: str | None = None,
     fuse_swiglu: bool = False,
     swiglu_limit: float | None = None,
+    compact_output: bool = False,
 ):
     """``C[r] = (A[row(r)] * SFA) @ (B[e] * SFB[e])^T``, ``e`` the expert of row ``r``.
 
@@ -970,6 +1052,9 @@ def _grouped_fp8_fp4_gemm(
     k_blocks = k_full + (tail > 0)
     tokens, tiles, num_experts = T.dynamic("tokens, tiles, num_experts")
     a_rows = tokens if gather else tiles * block_M
+    if compact_output:
+        assert not gather and narrow_codes and coded_scales and not fuse_swiglu
+    c_rows = T.dynamic("output_routes") if compact_output else tiles * block_M
     accum_dtype = T.float32
     sf_words = scale_words(K)
     row_segments = block_K // 16  # 16-byte cp.async copies of one A row
@@ -982,6 +1067,10 @@ def _grouped_fp8_fp4_gemm(
     stages = num_stages
     assert stages >= 2
     n_blocks = N // block_N
+    assert output_panels == 1 or not gather
+    assert 0 <= output_panel < output_panels and n_blocks % output_panels == 0
+    grid_n = n_blocks // output_panels
+    first_block = grid_n * output_panel
     code_rows = (
         T.dynamic("code_rows") if narrow_codes else num_experts * n_blocks * k_blocks
     )
@@ -1257,11 +1346,14 @@ def _grouped_fp8_fp4_gemm(
         C_sf=None,
         Weights=None,
     ):
-        with T.Kernel(T.ceildiv(N, block_N), tiles, threads=threads) as (bx, t):
+        with T.Kernel(grid_n, tiles, threads=threads) as (panel_x, t):
             if fuse_swiglu:
                 T.import_source(_FUSED_SWIGLU_EPILOGUE_HEADER)
             if swizzle_panel > 0:
                 T.use_swizzle(panel_size=swizzle_panel)
+            # Absolute block index for every weight, scale and output address.
+            # Splitting N changes neither the K reduction nor the route layout.
+            bx = panel_x + first_block
             if gather:
                 if trigger_after_loop:
                     pdl.wait()
@@ -1292,6 +1384,9 @@ def _grouped_fp8_fp4_gemm(
             code_base = T.alloc_var(T.int32) if narrow_codes else None
             Narrow_flag = T.alloc_var(T.int32) if narrow_codes else None
             rows_shared = T.alloc_shared((block_M,), T.int32)
+            # Keep the input addresses in expert order. Publish output offsets
+            # with rows_shared at the same barrier, before the first K tile.
+            destinations = T.alloc_shared((block_M,), T.int32) if compact_output else None
             a_row = T.alloc_local((a_copies,), T.int32)
             sfa_row = T.alloc_local((sfa_copies,), T.int32)
             C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
@@ -1304,6 +1399,8 @@ def _grouped_fp8_fp4_gemm(
             if not gather:
                 if tx < block_M:
                     route_reg = Order[t * block_M + tx]
+                    if compact_output:
+                        destinations[tx] = route_reg
                     rows_shared[tx] = T.if_then_else(
                         route_reg >= 0, t * block_M + tx, -1
                     )
@@ -1456,7 +1553,10 @@ def _grouped_fp8_fp4_gemm(
                     # Only real rows are stored; padding rows of the layout stay untouched.
                     for i, j in T.Parallel(block_M, block_N):
                         if rows_shared[i] >= 0:
-                            C[t * block_M + i, bx * block_N + j] = C_local[i, j]
+                            if compact_output:
+                                C[destinations[i], bx * block_N + j] = C_local[i, j]
+                            else:
+                                C[t * block_M + i, bx * block_N + j] = C_local[i, j]
 
 
     sfb_spec = (
@@ -1553,7 +1653,7 @@ def _grouped_fp8_fp4_gemm(
             SFBase: base_spec,
             Order: T.Tensor((tiles * block_M,), T.int32),
             TileExpert: T.Tensor((tiles,), T.int32),
-            C: T.Tensor((tiles * block_M, N), out_dtype),
+            C: T.Tensor((c_rows, N), out_dtype),
         ):
             body(A, SFA, B, BT, SFB, SFBase, Order, TileExpert, C, SFB8, Narrow)
 
@@ -1586,7 +1686,7 @@ def _grouped_fp8_fp4_gemm(
             SFBase: base_spec,
             Order: T.Tensor((tiles * block_M,), T.int32),
             TileExpert: T.Tensor((tiles,), T.int32),
-            C: T.Tensor((tiles * block_M, N), out_dtype),
+            C: T.Tensor((c_rows, N), out_dtype),
         ):
             body(A, SFA, B, None, SFB, SFBase, Order, TileExpert, C, SFB8, Narrow)
 
@@ -2087,6 +2187,7 @@ class MoeExpertsV41Plan:
         num_slots: int | None = None,
         narrow_codes: bool | None = None,
         slot_map: bool | None = None,
+        compact_tp: int = 0,
         late_rows: int | None = None,
     ):
         self.num_experts, self.topk, self.hidden, self.intermediate = (
@@ -2172,6 +2273,25 @@ class MoeExpertsV41Plan:
             )
             for dtype in self.idx_dtypes
         }
+        # TP8 target only. Carry both variants: R > 192 (including SP
+        # prefill and tiled scratch consumers) keeps the stock plan. No
+        # changes to expert weights, scale codes, gate/up, or K reduction.
+        self.compact_dispatch = {}
+        if (
+            compact_tp == 8
+            and (num_experts, topk, hidden) == (384, 6, 5120)
+            and intermediate in (320, 128)
+            and decode_block_M == 16 and block_N == 128
+            and self.narrow_codes and not self.slot_map
+            and self.num_slots == num_experts
+        ):
+            self.compact_dispatch = {
+                dtype: MoeDispatchV41Plan(
+                    num_experts, topk, decode_block_M, hidden, dtype, out_dtype,
+                    max_routes=192 * topk, compact_output=True,
+                )
+                for dtype in self.idx_dtypes
+            }
         self.dispatch = {
             dtype: MoeDispatchV41Plan(
                 num_experts,
@@ -2236,6 +2356,7 @@ class MoeExpertsV41Plan:
 
     def _dispatches(self) -> tuple[MoeDispatchV41Plan, ...]:
         out = list(self.decode_dispatch.values())
+        out.extend(self.compact_dispatch.values())
         if self._has_mid_tiles():
             out.extend(self.dispatch.values())
         if self._has_prefill_tiles():
@@ -2308,10 +2429,34 @@ class MoeExpertsV41Plan:
                 **gemm_config,
                 trigger_after_loop=late,
             )
+            if prefix == "prefill_" and fused and os.getenv("VLLM_DS41_TP8_MOE_PANELS"):
+                from .moe_panels import panel_count
+
+                count = panel_count(self)
+                if count:
+                    kernels["panel_down"] = {
+                        i: prepare.call(
+                            _grouped_fp8_fp4_gemm, hidden, inter, 1, False, block_M,
+                            num_stages=down_stages, trigger_after_loop=True,
+                            output_panel=i, output_panels=count, **gemm_config,
+                        )
+                        for i in range(count)
+                    }
+                    kernels["panel_combine"] = {
+                        i: prepare.call(moe_panel_combine, hidden, topk, count, i)
+                        for i in range(count)
+                    }
             if prefix != "late_" and not fused:  # the SwiGLU is the same at either trigger
                 swiglu_kwargs = {"slab_interleaved": True} if fuse_swiglu else {}
                 kernels[f"{prefix}swiglu"] = prepare.call(
                     moe_swiglu_cast, inter, block_M, self.swiglu_limit, **swiglu_kwargs
+                )
+        if self.compact_dispatch:
+            for name, late in (("compact_down", False), ("compact_late_down", True)):
+                kernels[name] = prepare.call(
+                    _grouped_fp8_fp4_gemm, hidden, inter, 1, False, self.decode_block_M,
+                    num_stages=self.down_num_stages, trigger_after_loop=late,
+                    compact_output=True, **config,
                 )
         return kernels
 
@@ -2334,6 +2479,8 @@ class MoeExpertsV41Plan:
         """The dispatch plan of a call at its tile height."""
         height = self.tile_height(rows)
         if height == self.decode_block_M:
+            if self.compact_dispatch and 0 < rows <= 192:
+                return self.compact_dispatch[idx_dtype]
             return self.decode_dispatch[idx_dtype]
         if height == self.block_M:
             return self.dispatch[idx_dtype]
@@ -2348,10 +2495,11 @@ class MoeExpertsV41Plan:
                 return self.mid_gate_up, self.mid_swiglu, self.mid_down
             swiglu = None if self._has_swiglu_fusion() else self.prefill_swiglu
             return self.prefill_gate_up, swiglu, self.prefill_down
+        compact = self.compact_dispatch and 0 < rows <= 192
         if rows >= self.late_trigger_rows:
             swiglu = None if self._has_swiglu_fusion() else self.swiglu
-            return self.late_gate_up, swiglu, self.late_down
-        return self.gate_up, self.swiglu, self.down
+            return self.late_gate_up, swiglu, self.compact_late_down if compact else self.late_down
+        return self.gate_up, self.swiglu, self.compact_down if compact else self.down
 
     def declare_kernels(self) -> None:
         """Declare the grouped GEMMs, the fused SwiGLU and each reachable dispatch
@@ -2440,11 +2588,18 @@ class MoeExpertsV41Plan:
         hidden, inter = self.hidden, self.intermediate
         fused = self._is_fused_rows(rows)
         bf16_cols = hidden if fused else max(hidden, 2 * inter)
+        bf16_rows = layout_rows
+        if dispatch.compact_output:
+            # Gate/up aliasing still needs its original layout before down.
+            # With the fused epilogue only the compact output needs BF16.
+            h_elements = 0 if fused else layout_rows * (2 * inter)
+            bf16_rows = max(rows * self.topk, -(-h_elements // hidden))
+            bf16_cols = hidden
         specs = [
             *dispatch.workspace_specs(rows),
             ((layout_rows, inter), torch.float8_e4m3fn),  # down input, MXFP8
             ((layout_rows, 4 * scale_words(inter)), torch.uint8),
-            ((layout_rows, bf16_cols), torch.bfloat16),  # down output (aliases gate/up output)
+            ((bf16_rows, bf16_cols), torch.bfloat16),  # down output (aliases gate/up output)
         ]
         return tuple(specs)
 
@@ -2478,6 +2633,14 @@ class MoeExpertsV41Plan:
         and ``shared`` (a callable one is still called here), which must stay
         unchanged until its last call.
         """
+        pipeline = None
+        if (
+            out is None and shared is not None and hasattr(self, "panel_down")
+            and expert_to_slot is None and wait_w2 is None
+        ):
+            from .moe_panels import start
+
+            pipeline = start(self, topk_ids.shape[0])
         dispatch, layout, y = self.run_routed(
             x,
             topk_ids,
@@ -2486,9 +2649,12 @@ class MoeExpertsV41Plan:
             workspace=workspace,
             expert_to_slot=expert_to_slot,
             wait_w2=wait_w2,
+            **({"pipeline": pipeline} if pipeline is not None else {}),
         )
         if callable(shared):
             shared = shared()
+        if pipeline is not None:
+            return pipeline.bind(dispatch, layout, shared)
         if out is not None:
             return dispatch.combine(y, layout, out, shared=shared)
 
@@ -2507,6 +2673,7 @@ class MoeExpertsV41Plan:
         *,
         expert_to_slot=None,
         wait_w2=None,
+        pipeline=None,
     ):
         """Run dispatch, gate_up/swiglu, and down without combining routes.
 
@@ -2549,17 +2716,20 @@ class MoeExpertsV41Plan:
             )
         else:
             hq, h_sf, hy = buffers[count:]
-            layout_rows = hy.shape[0]
+            layout_rows = hq.shape[0]
             flat_hy = hy.view(-1)
             h = flat_hy[: layout_rows * (2 * self.intermediate)].view(
                 layout_rows, 2 * self.intermediate
             )
-            y = flat_hy[: layout_rows * self.hidden].view(layout_rows, self.hidden)
+            y_rows = rows * self.topk if dispatch.compact_output else layout_rows
+            y = flat_hy[: y_rows * self.hidden].view(y_rows, self.hidden)
             h_words = h_sf.view(torch.uint32)
             gate_up_kernel(x.values, x_words, *_present(gate_up), order, tile_expert, h)
             swiglu_kernel(h, hq, h_sf, order, layout["layout_weights"], tile_expert)
         if wait_w2 is not None:
             wait_w2()
+        if pipeline is not None:
+            down_kernel = pipeline.first_down
         down_kernel(hq, h_words, *_present(down), order, tile_expert, y)
         return dispatch, layout, y
 
