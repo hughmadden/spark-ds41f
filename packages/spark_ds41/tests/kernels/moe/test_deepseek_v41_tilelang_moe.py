@@ -28,11 +28,13 @@ from spark_ds41.tilelang.gemm import (  # noqa: E402
 )
 from spark_ds41.tilelang.linear import (  # noqa: E402
     _calls,
+    _launch,
     cast_mxfp8,
 )
 from spark_ds41.tilelang.moe import (  # noqa: E402
     MoeDispatchV41Plan,
     MoeExpertsV41Plan,
+    _present,
     carve,
     grouped_fp8_fp4_gemm,
     moe_swiglu_cast,
@@ -1076,3 +1078,61 @@ def test_tp8_compact_moe_bits(width, idx):
         stock.run(cast, ids, scores, weights, a, shared=x)
         packed.run(cast, ids, scores, weights, b, shared=x)
         assert torch.equal(a.view(torch.int16), b.view(torch.int16)), (width, rows)
+
+
+@pytest.mark.parametrize("width", [128, 320])
+@pytest.mark.parametrize("panels", [2, 4])
+@torch.inference_mode()
+def test_tp8_panel_down_and_folded_combine(monkeypatch, width, panels):
+    """Compare every column with unsplit W2, including padding and an all-masked row."""
+    import tilelang
+
+    monkeypatch.setenv("VLLM_DS41_TP8_MOE_PANELS", str(panels))
+    hidden, rows, experts = 5120, 121, 8
+    plan = MoeExpertsV41Plan(384, 6, hidden, width, max_rows=33216, swiglu_limit=LIMIT)
+    kernels = plan.kernels()
+    selected = {key: kernels[key] for key in ("prefill_down", "panel_down", "panel_combine")}
+    dispatch = plan._dispatch_for(8193, torch.int64)
+    selected["combine"] = dispatch.kernels()["combine_kernels"][True, False]
+    tilelang.prepare(_calls(selected))
+    run = _launch(selected)
+
+    # The shorter TP8 shard has only 64 live columns. Its padding must stay zero.
+    gen = _gen(1017 + width)
+    w, scales, _ = _experts(experts, hidden, width, 93)
+    weights = plan.prepare_weight(w, scales, gate_up=False)
+    block = plan.prefill_block_M
+    tiles = (6 * rows + block - 1) // block + 1
+    size = tiles * block
+    order = torch.full((size,), -1, dtype=torch.int32, device=DEVICE)
+    pos = torch.randperm(6 * rows, generator=gen, device=DEVICE, dtype=torch.int32).view(rows, 6)
+    pos[4::19, 2] = -1
+    pos[-1] = -1
+    live = pos >= 0
+    order[pos[live].long()] = torch.arange(6 * rows, device=DEVICE, dtype=torch.int32)[live.flatten()]
+    ids = torch.arange(tiles, dtype=torch.int32, device=DEVICE) % experts
+    ids[-1] = -1
+    x = torch.randn((size, width), generator=gen, device=DEVICE).bfloat16()
+    if width == 128:
+        x[:, 64:] = 0
+    q = cast_mxfp8(x)
+    args = q.values, q.scales.view(torch.uint32), *_present(weights), order, ids
+    shared = torch.randn((rows, hidden), generator=gen, device=DEVICE).bfloat16()
+    scores = torch.zeros((rows, 6), device=DEVICE)
+    baseline = torch.full((size, hidden), NAN, device=DEVICE, dtype=torch.bfloat16)
+    target = torch.full_like(baseline, NAN)
+    ref = torch.empty_like(shared)
+    run["prefill_down"](*args, baseline)
+    run["combine"](baseline, pos, scores, shared, ref)
+
+    cols = hidden // panels
+    chunks = shared.new_empty((panels, rows, cols))
+    for i in range(panels):
+        run["panel_down"][i](*args, target)
+        run["panel_combine"][i](target, pos, shared, chunks[i])
+        assert torch.isnan(target[:, (i + 1) * cols:]).all(), i
+    out = torch.cat(chunks.unbind(), dim=-1)
+    assert torch.isfinite(out).all() and not torch.equal(out, shared)
+    assert torch.equal(out[-1].view(torch.int16), shared[-1].view(torch.int16))
+    assert torch.equal(target.view(torch.int16), baseline.view(torch.int16))
+    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))

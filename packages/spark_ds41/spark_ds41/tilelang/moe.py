@@ -989,12 +989,12 @@ def _grouped_fp8_fp4_gemm(
     coded_scales: bool = False,
     narrow_codes: bool = False,
     trigger_after_loop: bool = False,
-    output_panels: int = 1,
-    output_panel: int = 0,
     swizzle_panel: int = 0,
     eviction_policy: str | None = None,
     fuse_swiglu: bool = False,
     swiglu_limit: float | None = None,
+    output_panels: int = 1,
+    output_panel: int = 0,
     compact_output: bool = False,
 ):
     """``C[r] = (A[row(r)] * SFA) @ (B[e] * SFB[e])^T``, ``e`` the expert of row ``r``.
